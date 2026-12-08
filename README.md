@@ -8,6 +8,10 @@ Beats cloud Whisper API in accuracy, runs completely offline, zero subscriptions
 [![C++17 Metal](https://img.shields.io/badge/Engine-C%2B%2B17%20%2B%20Metal-00599C?logo=cplusplus&logoColor=white)](engine/rayo-whisper-fast.cpp)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
+<p align="center">
+  <img src="assets/benchmark-verdict.png" alt="#1 overall on Mac. Only Groq beats us on raw WER." width="100%" />
+</p>
+
 ---
 
 ## Why RayoFlow?
@@ -28,17 +32,17 @@ Most local Whisper dictation apps feel noticeably worse than cloud tools like Wi
 
 ## Benchmarks
 
-Evaluated on a real-world 15-clip conversational benchmark (built-in MacBook desk microphone, mixed Spanish/English technical speech, 1.7s–39s utterances, scored against human-verified ground truth):
+Evaluated on a real-world 15-clip conversational benchmark (575 words, built-in MacBook Pro desk microphone, mixed Spanish/English technical speech, 1.7s–38.9s utterances, scored against human-verified ground truth on Apple M3 Pro):
 
-| Configuration | WER (lower is better) | Word Recall | Punctuation | Runs Offline? |
-|---|---:|---:|---:|:---:|
-| Naive local Whisper (`audio_ctx` bucketing + aggressive trim) | 44.0% – 49.9% | 61.4% – 69.4% | 76% | Yes |
-| Truncated `audio_ctx=512..` + AGC + Neutral Prompt | 15.7% | 95.7% | 98% | Yes |
-| Stock `whisper.cpp` Turbo Q8 (`ac=0`, no AGC) | 12.8% | 95.7% | ~76% | Yes |
-| Cloud Whisper Large-v3 FP16 API (reference ceiling) | 9.7% | 98.4% | 100% | No ($$) |
-| **RayoFlow v9.0 (`large-v3-turbo-q8_0` + AGC + `ac=0`)** | **9.6%** | **97.6%** | **100%** | **100% Local** |
+| Configuration | WER (lower is better) | Word Recall | Punctuation | Latency p50 | Offline? |
+|---|---:|---:|---:|---:|:---:|
+| Naive local Whisper (`audio_ctx` bucketing + aggressive VAD) | 49.9% | 61.4% | 98% | ~94 ms *(drops 39%)* | Yes |
+| Truncated `audio_ctx=512..` + AGC + Neutral Prompt *(14-clip)* | 15.7% | 95.7% | 98% | — | Yes |
+| Stock `whisper.cpp` Turbo Q8 (`ac=0`, no AGC) *(14-clip)* | 12.8% | 95.7% | 76% | ~920 ms | Yes |
+| Groq Whisper Large-v3 FP16 API *(cloud reference)* | 9.0% | 98.3% | 75% | 512 ms *(1,125 ms >35s)* | No ($6/mo) |
+| **RayoFlow v9.0 (`large-v3-turbo-q8_0` + AGC + `ac=0`)** | **10.1%** | **97.4%** | **100%** | **718 ms** *(**180 ms** S1)* | **100% Local ($0)** |
 
-> On Apple Silicon, `AF_UNIX` binary IPC adds `<0.4ms` overhead, Key-Down GPU pre-wake eliminates cold-clock stalls, and S1 Speculative End-of-Speech achieves **~15–60ms** paste latency after releasing `Fn`.
+> On Apple Silicon, `AF_UNIX` binary IPC adds `<0.4ms` overhead, Key-Down GPU pre-wake eliminates cold-clock stalls, S1 Speculative End-of-Speech achieves **~15–450ms** (`~180ms` typical) paste latency after releasing `Fn`, and background 22s pause-aware splitting keeps >35s dictations flat at **718–792ms** (faster than Groq Cloud's `990–1,125ms`).
 
 ---
 
