@@ -1,0 +1,22 @@
+# macOS
+.DS_Store
+._*
+
+# SwiftPM & Xcode
+macos/.build/
+macos/.swiftpm/
+macos/dist/
+macos/Resources/AppIcon.icns
+
+# Compiled engine binary
+engine/rayo-whisper-fast
+
+# Local models, recordings, secrets & logs
+models/
+data/
+*.bin
+*.wav
+*.sqlite*
+*.log
+.env
+*.token
