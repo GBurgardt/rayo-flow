@@ -461,10 +461,10 @@ final class AudioManager {
             let (rms, db) = Self.computeRMSAndDB(buffer: buffer)
 
             if !self.isRecordingActive {
-                if rms < 0.010 {
+                if rms < 0.005 {
                     let uid = targetUID
                     self.writeQueue.async {
-                        self.noiseFloorRMS = min(0.0045, max(0.0008, self.noiseFloorRMS * 0.94 + rms * 0.06))
+                        self.noiseFloorRMS = min(0.0022, max(0.0008, self.noiseFloorRMS * 0.94 + rms * 0.06))
                         self.noiseFloorByDeviceUID[uid] = self.noiseFloorRMS
                     }
                 }
@@ -524,15 +524,18 @@ final class AudioManager {
                         let ptr = chData[0]
                         self.chunkSamples.append(contentsOf: UnsafeBufferPointer(start: ptr, count: count))
 
-                        // Unconditional 2-frame (~21ms) debounce rejects key-lift thumps while catching resumed speech
+                        // v9.1 Zero-Drop S1 Invalidation:
+                        //   1. Sensitive threshold (0.0018..0.0035, never poisoned by speech) catches soft resumed speech
+                        //   2. Hard 0.65s staleness cap: if key stays held >0.65s after S1 fired, always invalidate
                         if self.specActive && self.specValid {
-                            let specSoftThresh = max(0.0024 as Float, self.noiseFloorRMS * 1.9)
+                            let specSoftThresh = max(0.0018 as Float, self.noiseFloorRMS * 1.6)
                             if rms > specSoftThresh {
                                 self.specLoudConsecutiveFrames += 1
                             } else {
                                 self.specLoudConsecutiveFrames = 0
                             }
-                            if self.specLoudConsecutiveFrames >= 2 {
+                            let samplesAfterSpec = self.chunkSamples.count - self.specEndSampleIndex
+                            if self.specLoudConsecutiveFrames >= 2 || samplesAfterSpec > 10_400 {
                                 let deadSeq = self.specSeq
                                 self.specValid = false
                                 self.specActive = false
@@ -543,18 +546,19 @@ final class AudioManager {
                             }
                         }
 
-                        // Calibrated VAD for built-in MacBook desk mics
-                        let speechThreshold = max(0.0022 as Float, self.noiseFloorRMS * 2.2)
+                        // v9.1 Calibrated VAD: never drift noiseFloorRMS upward during speech
+                        let speechThreshold = max(0.0020 as Float, self.noiseFloorRMS * 2.0)
                         if rms > speechThreshold {
                             self.hadSpeechInChunk = true
                             self.silenceSamplesCount = 0
                             self.speechSamplesSinceInvalidated += count
-                            self.noiseFloorRMS = min(0.0045, self.noiseFloorRMS * 0.997 + min(rms, 0.005) * 0.003)
                         } else {
                             self.silenceSamplesCount += count
-                            self.noiseFloorRMS = max(0.0008, self.noiseFloorRMS * 0.94 + rms * 0.06)
+                            if rms < 0.0040 {
+                                self.noiseFloorRMS = min(0.0022, max(0.0008, self.noiseFloorRMS * 0.94 + rms * 0.06))
+                                self.noiseFloorByDeviceUID[targetUID] = self.noiseFloorRMS
+                            }
                         }
-                        self.noiseFloorByDeviceUID[targetUID] = self.noiseFloorRMS
 
                         if self.isStoppingTail {
                             // 50ms (800 samples) silence exit; engine appends 160ms zero-padding cushion
@@ -610,10 +614,10 @@ final class AudioManager {
             return
         }
 
-        // STEP 1: Long-Dictation-Only Chunking (> 22s, inside Whisper's 30s native window)
-        let tier1Start = Int(22.0 * Double(sr))
+        // STEP 1: Long-Dictation-Only Chunking (> 20s, inside Whisper's 30s native window)
+        let tier1Start = Int(20.0 * Double(sr))
         let hardCap    = Int(27.0 * Double(sr))
-        let pauseTier1 = Int(0.45 * Double(sr))
+        let pauseTier1 = Int(0.32 * Double(sr))
 
         if n >= tier1Start && silenceSamplesCount >= pauseTier1 {
             let splitAt = max(Int(15.0 * Double(sr)), n - silenceSamplesCount / 2)
@@ -622,8 +626,8 @@ final class AudioManager {
         }
 
         if n >= hardCap {
-            let win = Int(0.08 * Double(sr))
-            let searchStart = Int(20.0 * Double(sr))
+            let win = Int(0.12 * Double(sr))
+            let searchStart = Int(18.0 * Double(sr))
             var bestCut = n
             var bestRMS: Float = Float.greatestFiniteMagnitude
             var pos = searchStart
@@ -647,13 +651,13 @@ final class AudioManager {
             return
         }
 
-        // STEP 2: Safe S1 Speculative End-of-Speech Trigger (whole <= 14s utterance, >= 260ms silence)
+        // STEP 2: Safe S1 Speculative End-of-Speech Trigger (whole <= 14s utterance, >= 420ms silence)
         guard speculativeEnabled else { return }
 
         let minSpecSamples = Int(0.50 * Double(sr))
         let maxSpecSamples = Int(14.0 * Double(sr))
-        let specPauseSamples = Int(0.26 * Double(sr))
-        let specCooldown = Int(0.45 * Double(sr))
+        let specPauseSamples = Int(0.42 * Double(sr))
+        let specCooldown = Int(1.20 * Double(sr))
 
         if !specActive && n >= minSpecSamples && n <= maxSpecSamples &&
            silenceSamplesCount >= specPauseSamples &&
@@ -747,7 +751,8 @@ final class AudioManager {
             self.tailPlaySound = playSound
             self.tailCompletion = completion
 
-            if (self.specActive && self.specValid) ||
+            let specFresh = self.specActive && self.specValid && (self.chunkSamples.count - self.specEndSampleIndex) <= 10_400
+            if specFresh ||
                self.silenceSamplesCount >= 800 ||
                tailMs <= 0 {
                 self.finishTailLocked()
@@ -783,17 +788,26 @@ final class AudioManager {
         let abortSeq: UInt64
         let tailPCM: Data?
 
-        if specActive && specValid {
+        // v9.1 HARD ZERO-DROP INVARIANT: accept S1 ONLY if <= 0.65s arrived after specEndSampleIndex
+        // AND every 20ms frame after specEndSampleIndex is verified silence (< 0.0022 RMS)
+        let specPostLen = max(0, chunkSamples.count - specEndSampleIndex)
+        let specPostSilent: Bool = {
+            guard specActive && specValid && specPostLen <= 10_400 else { return false }
+            if specPostLen < 320 { return true }
+            return Self.maxFrameRMS(Array(chunkSamples[specEndSampleIndex..<chunkSamples.count])) < 0.0022
+        }()
+
+        if specActive && specValid && specPostSilent {
             matchedSeq = specSeq
             abortSeq = 0
             tailPCM = nil
-        } else if chunksEmitted > 0 && !tailHasSpeech && Self.maxFrameRMS(chunkSamples) < 0.0022 {
+        } else if chunksEmitted > 0 && !tailHasSpeech && Self.maxFrameRMS(chunkSamples) < 0.0020 {
             matchedSeq = 0
-            abortSeq = lastInvalidatedSpecSeq
+            abortSeq = specActive ? specSeq : lastInvalidatedSpecSeq
             tailPCM = nil
         } else {
             matchedSeq = 0
-            abortSeq = lastInvalidatedSpecSeq
+            abortSeq = specActive ? specSeq : lastInvalidatedSpecSeq
             tailPCM = chunkSamples.count >= 1600 ? Self.rawPCMDataSlice(samples: chunkSamples, endIndex: chunkSamples.count) : nil
         }
 

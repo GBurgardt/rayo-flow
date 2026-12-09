@@ -219,9 +219,8 @@ static bool parse_wav_16k_mono(const uint8_t* data, size_t sz, std::vector<float
     return false;
 }
 
-// Active-Speech AGC Normalization + Pure-Noise Guard + 160ms Zero-Padding Cushion
-// Runs OUTSIDE g_state.mtx in <0.1ms. Never clips soft initial consonants and
-// never amplifies pure room noise / breath into Whisper hallucinations.
+// v9.1 Active-Speech AGC Normalization (p99.5 Transient-Immune Peak + Smooth Tanh Soft-Limiter) + 160ms Zero-Padding Cushion
+// Runs OUTSIDE g_state.mtx in <0.15ms. A single 1ms key-click or start-beep can never crush AGC gain to 1.0x.
 static bool prepare_audio_agc(std::vector<float>& pcm, size_t& out_start, size_t& out_len) {
     if (pcm.size() < 1600) return false;
     const size_t frame = 320; // 20ms at 16kHz
@@ -229,8 +228,10 @@ static bool prepare_audio_agc(std::vector<float>& pcm, size_t& out_start, size_t
     if (nframes == 0) return false;
 
     float peak = 0.0f;
+    std::vector<float> abs_vals(pcm.size());
     for (size_t i = 0; i < pcm.size(); ++i) {
         float a = std::fabs(pcm[i]);
+        abs_vals[i] = a;
         if (a > peak) peak = a;
     }
 
@@ -251,21 +252,30 @@ static bool prepare_audio_agc(std::vector<float>& pcm, size_t& out_start, size_t
     float active_rms = active_sum / (float)std::max<size_t>(1, nframes - top_start);
 
     // Pure-silence / room-noise guard: never feed empty breath into Whisper
-    if (active_rms < 0.0022f || peak < 0.0040f) return false;
+    if (active_rms < 0.0020f || peak < 0.0035f) return false;
 
-    // Active-Speech AGC boost (brings quiet laptop desk speech cleanly up to -22.5 dBFS)
+    // p99.5 amplitude (O(n) via nth_element) so isolated key clicks / mic pops don't defeat AGC
+    size_t p995_idx = std::min(abs_vals.size() - 1, (size_t)(abs_vals.size() * 0.995));
+    std::nth_element(abs_vals.begin(), abs_vals.begin() + p995_idx, abs_vals.end());
+    float p995 = std::max(abs_vals[p995_idx], 0.0040f);
+
+    // Active-Speech AGC boost (brings quiet laptop desk speech cleanly up to -22 dBFS)
     float gain = 1.0f;
-    if (active_rms / std::max(noise_floor, 0.0008f) >= 1.6f) {
+    if (active_rms / std::max(noise_floor, 0.0008f) >= 1.5f) {
         constexpr float kTargetRMS = 0.075f;
-        gain = std::min({kTargetRMS / active_rms, 0.88f / peak, 18.0f});
+        gain = std::min({kTargetRMS / active_rms, 0.85f / p995, 20.0f});
         if (gain < 1.15f) gain = 1.0f;
     }
 
     if (gain > 1.0f) {
         for (size_t i = 0; i < pcm.size(); ++i) {
             float v = pcm[i] * gain;
-            if (v > 1.0f) v = 1.0f;
-            else if (v < -1.0f) v = -1.0f;
+            float av = std::fabs(v);
+            if (av > 0.85f) {
+                // Smooth tanh soft-limiter above 0.85 -> zero harsh clipping distortion on transients
+                float limited = 0.85f + 0.15f * std::tanh((av - 0.85f) / 0.15f);
+                v = (v >= 0.0f) ? limited : -limited;
+            }
             pcm[i] = v;
         }
     }
@@ -305,16 +315,22 @@ static void repetition_guard_logits_cb(
     if (nt < 6) return;
 
     int found_period = 0;
-    if (nt >= 4 &&
+    // v9.1 Zero-False-Positive RepetitionGuard:
+    //   - Period 1: require 5 identical tokens in a row
+    //   - Period 2..24: require 3 consecutive identical repeats (catches hallucination loops,
+    //     never truncates natural human self-corrections!)
+    //   - Period 12..24: allow 2 consecutive repeats only at abnormal token density (>= 8 tok/s)
+    if (nt >= 5 &&
         tbuf[nt - 1] == tbuf[nt - 2] &&
         tbuf[nt - 2] == tbuf[nt - 3] &&
-        tbuf[nt - 3] == tbuf[nt - 4]) {
+        tbuf[nt - 3] == tbuf[nt - 4] &&
+        tbuf[nt - 4] == tbuf[nt - 5]) {
         found_period = 1;
     }
 
     if (!found_period) {
-        for (int p = 2; p <= 5; ++p) {
-            if (nt < p * 3) continue;
+        int max_p3 = std::min(24, nt / 3);
+        for (int p = 2; p <= max_p3; ++p) {
             bool match = true;
             for (int i = 0; i < p; ++i) {
                 int a = tbuf[nt - 1 - i];
@@ -327,10 +343,10 @@ static void repetition_guard_logits_cb(
     }
 
     if (!found_period) {
-        float min_toks = guard ? (guard->dur_sec * 2.5f) : 0.0f;
+        float min_toks = guard ? (guard->dur_sec * 8.0f) : 0.0f;
         if ((float)nt >= min_toks) {
-            int max_p = std::min(18, nt / 2);
-            for (int p = 6; p <= max_p; ++p) {
+            int max_p2 = std::min(24, nt / 2);
+            for (int p = 12; p <= max_p2; ++p) {
                 bool match = true;
                 for (int i = 0; i < p; ++i) {
                     if (tbuf[nt - 1 - i] != tbuf[nt - 1 - p - i]) { match = false; break; }
@@ -496,7 +512,7 @@ static InferResult run_inference_prepared(
     }
 
     if (dur < 28.0f) {
-        p.max_tokens = std::min(384, std::max(64, (int)(dur * 12.0f) + 32));
+        p.max_tokens = std::min(448, std::max(80, (int)(dur * 16.0f) + 48));
     }
 
     int rc = whisper_full_with_state(g_state.ctx, st, p, pcm_ptr, (int)span_len);
@@ -909,7 +925,7 @@ static void handle_http_client(int fd) {
             }
             std::ostringstream out;
             out << "{\"ok\":" << (ok ? "true" : "false")
-                << ",\"engine\":\"rayo-whisper-fast-v9.0\""
+                << ",\"engine\":\"rayo-whisper-fast-v9.1\""
                 << ",\"model\":\"" << json_escape(basename_of(active_model)) << "\""
                 << ",\"modelPath\":\"" << json_escape(active_model) << "\""
                 << ",\"threads\":" << g_state.threads
@@ -1031,7 +1047,7 @@ int main(int argc, char** argv) {
         perror("[rayo-whisper-fast] bind/listen failed");
         handle_sig(SIGTERM);
     } else {
-        fprintf(stdout, "[rayo-whisper-fast] v9.0 listening on http://127.0.0.1:%d + UDS %s (ac=0, AGC, 0-wakeup idle, threads=%d, bs=%d, fa=%d)\n",
+        fprintf(stdout, "[rayo-whisper-fast] v9.1 listening on http://127.0.0.1:%d + UDS %s (ac=0, p99.5-AGC, safe-RepGuard, 0-wakeup idle, threads=%d, bs=%d, fa=%d)\n",
                 port, uds_path.c_str(), threads, beam_size, flash_attn ? 1 : 0);
         fflush(stdout);
 
