@@ -148,8 +148,15 @@ final class AudioManager {
         Self.installDeviceListenerIfNeeded()
         Self.deviceCacheLock.lock()
         Self.onDevicesChangedHooks.append { [weak self] in
+            // Only tear down AVAudioEngine if the bound input device actually vanished
+            let currentDevices = Self.listInputDevices()
             DispatchQueue.main.async {
                 guard let self else { return }
+                if let boundUID = self.engineDeviceUID,
+                   boundUID != "__default__",
+                   currentDevices.contains(where: { $0.uid == boundUID }) {
+                    return
+                }
                 if self.isRecordingActive {
                     self.needsEngineRebuildAfterStop = true
                 } else {
@@ -401,6 +408,25 @@ final class AudioManager {
         needsEngineRebuildAfterStop = false
 
         // PATH C: Cold AVAudioEngine creation (first dictation, device change, or wake-from-sleep)
+        // Guard against macOS CoreAudio HAL spin hang in AVAEHalUtil::GetSubDevices:
+        // zero-idle-cost 3.5s watchdog self-restarts cleanly if CoreAudio wedges the main thread.
+        let watchdogCanceled = OSAllocatedUnfairLock(initialState: false)
+        let watchdogWork = DispatchWorkItem {
+            guard !watchdogCanceled.withLock({ $0 }) else { return }
+            NSLog("[RayoFlow] WATCHDOG: CoreAudio HAL wedged >3.5s in AVAudioEngine.inputNode — self-restarting cleanly")
+            let appPath = Bundle.main.bundlePath
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/sh")
+            p.arguments = ["-c", "sleep 0.25 && /usr/bin/open -g \"\(appPath)\""]
+            try? p.run()
+            _exit(75)
+        }
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 3.5, execute: watchdogWork)
+        defer {
+            watchdogCanceled.withLock { $0 = true }
+            watchdogWork.cancel()
+        }
+
         let newEngine = AVAudioEngine()
         let inputNode = newEngine.inputNode
 
